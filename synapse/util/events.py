@@ -13,11 +13,11 @@
 #
 #
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, StrictStr, ValidationError, field_validator
 
-from synapse.types import JsonDict
+from synapse.types import JsonMapping
 from synapse.util.pydantic_models import ParseModel
 from synapse.util.stringutils import random_string
 
@@ -103,7 +103,50 @@ class TopicContent(ParseModel):
             return None
 
 
-def get_plain_text_topic_from_event_content(content: JsonDict) -> str | None:
+class ThirdPartyInviteSigned(ParseModel):
+    """
+    The `signed` object of a third-party invite, as found in
+    `m.room.member` -> `content` -> `third_party_invite` -> `signed`.
+
+    See `SignedThirdPartyInvite` in the Matrix specification.
+    """
+
+    mxid: StrictStr
+    token: StrictStr
+    signatures: dict[StrictStr, dict[StrictStr, StrictStr]]
+
+
+class ThirdPartyInvite(ParseModel):
+    """
+    `m.room.member` -> `content` -> `third_party_invite`
+    """
+
+    signed: ThirdPartyInviteSigned
+
+
+class ThirdPartyInviteMemberContent(ParseModel):
+    """
+    The `content` of an `m.room.member` invite issued from a third-party invite.
+    """
+
+    membership: Literal["invite"]
+    third_party_invite: ThirdPartyInvite
+
+
+class ExchangeThirdPartyInviteEvent(ParseModel):
+    """
+    The event body of a `PUT /_matrix/federation/v1/exchange_third_party_invite`
+    request: an `m.room.member` invite carrying a signed `third_party_invite`.
+    """
+
+    room_id: StrictStr
+    type: Literal["m.room.member"]
+    sender: StrictStr
+    state_key: StrictStr
+    content: ThirdPartyInviteMemberContent
+
+
+def get_plain_text_topic_from_event_content(content: JsonMapping) -> str | None:
     """
     Given the `content` of an `m.room.topic` event, returns the plain-text topic
     representation. Prefers pulling plain-text from the newer `m.topic` field if

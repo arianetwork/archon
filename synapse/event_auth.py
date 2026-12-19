@@ -61,10 +61,12 @@ from synapse.api.room_versions import (
     EventFormatVersions,
     RoomVersion,
 )
-from synapse.events import FrozenEventVMSC4242, is_creator
+from synapse.events import is_creator
+from synapse.events.py_protocol import supports_msc4242_state_dag
 from synapse.state import CREATE_KEY
 from synapse.storage.databases.main.events_worker import EventRedactBehaviour
 from synapse.types import (
+    JsonMapping,
     MutableStateMap,
     StateKey,
     StateMap,
@@ -162,6 +164,7 @@ async def check_state_independent_auth_rules(
     store: _EventSourceStore,
     event: "EventBase",
     batched_auth_events: Mapping[str, "EventBase"] | None = None,
+    batched_rejections: Mapping[str, str] | None = None,
 ) -> None:
     """Check that an event complies with auth rules that are independent of room state
 
@@ -173,6 +176,11 @@ async def check_state_independent_auth_rules(
         event: the event being checked.
         batched_auth_events: if the event being authed is part of a batch, any events
             from the same batch that may be necessary to auth the current event
+        batched_rejections: event ID to rejection reason for any events in `batched_auth_events`
+            which have been rejected. Events in the batch have not been persisted
+            yet, so their rejection is recorded neither on the event nor in the database,
+            and the caller has to tell us. Used so that rejection cascades through
+            `auth_events` and (for MSC4242 State DAG rooms') `prev_state_events`.
 
     Raises:
         AuthError if the checks fail
@@ -187,8 +195,8 @@ async def check_state_independent_auth_rules(
         return
 
     # State DAGs 2. Considering the event's prev_state_events:
-    if event.room_version.msc4242_state_dags:
-        prev_state_events_ids = set(cast(FrozenEventVMSC4242, event).prev_state_events)
+    if supports_msc4242_state_dag(event):
+        prev_state_events_ids = set(event.prev_state_events)
         # Fetch all of the `prev_state_events`
         prev_state_events = {}
         # Try to load the `prev_state_events` from `batched_auth_events` initially as
@@ -242,11 +250,14 @@ async def check_state_independent_auth_rules(
                 )
             # 2.3 If there are entries which were themselves rejected under the checks performed on
             # receipt of a PDU, reject.
-            if prev_state_event.rejected_reason is not None:
+            rejected_reason = prev_state_event.rejected_reason
+            if rejected_reason is None and batched_rejections is not None:
+                rejected_reason = batched_rejections.get(prev_state_event.event_id)
+            if rejected_reason is not None:
                 raise AuthError(
                     403,
                     f"During auth for event {event.event_id} in room {event.room_id}, event has a "
-                    + f"prev_state_event which is rejected ({prev_state_event.rejected_reason}): "
+                    + f"prev_state_event which is rejected ({rejected_reason}): "
                     + f"{prev_state_event.event_id}",
                 )
 
@@ -326,7 +337,10 @@ async def check_state_independent_auth_rules(
 
         # 2.3 ... If there are entries which were themselves rejected under the checks performed on receipt
         # of a PDU, reject.
-        if auth_event.rejected_reason:
+        rejected_reason = auth_event.rejected_reason
+        if rejected_reason is None and batched_rejections is not None:
+            rejected_reason = batched_rejections.get(auth_event.event_id)
+        if rejected_reason is not None:
             raise AuthError(
                 403,
                 "During auth for event %s: found rejected event %s in the state"
@@ -515,8 +529,7 @@ def _check_create(event: "EventBase") -> None:
         raise AuthError(403, "Create event has prev events")
 
     # State DAGs 1.2 If it has any prev_state_events, reject.
-    if event.room_version.msc4242_state_dags:
-        assert isinstance(event, FrozenEventVMSC4242)
+    if supports_msc4242_state_dag(event):
         if len(event.prev_state_events) > 0:
             raise AuthError(403, "Create event has prev state events")
 
@@ -856,6 +869,7 @@ def get_send_level(
         power level required to send this event.
     """
 
+    power_levels_content: JsonMapping
     if power_levels_event:
         power_levels_content = power_levels_event.content
     else:
